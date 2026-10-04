@@ -36,11 +36,29 @@ from rich.text import Text
 
 # Lightning - using the high-level API from pyln-proto v26.04.1
 try:
-    from pyln.proto.primitives import PrivateKey
-    from pyln.proto.wire import connect as lightning_connect
+    from pyln.proto.primitives import PrivateKey, PublicKey
+    from pyln.proto.wire import LightningConnection
 except ImportError:
-    lightning_connect = None
+    LightningConnection = None
     PrivateKey = None
+    PublicKey = None
+
+# Per socket operation timeout (connect, single recv, ...)
+SOCKET_TIMEOUT = 10.0
+# Hard upper bound for a whole protocol exchange, so that a peer trickling
+# bytes (or streaming unrelated messages) cannot keep a task alive forever.
+HANDSHAKE_DEADLINE = 15.0
+# Upper bound on how much data we are willing to buffer from a peer.
+MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+
+
+def _recv_before(sock: socket.socket, bufsize: int, deadline: float) -> bytes:
+    """recv() that never blocks past the absolute monotonic `deadline`."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("overall deadline exceeded")
+    sock.settimeout(min(remaining, SOCKET_TIMEOUT))
+    return sock.recv(bufsize)
 
 
 class TaskSpec(BaseModel):
@@ -98,24 +116,48 @@ def _wait_for_jsonrpc_response(
     request_id: int,
     host: str,
     port: int,
-    timeout: float = 10.0,
+    timeout: float = HANDSHAKE_DEADLINE,
 ) -> dict:
     """
     Read newline-delimited JSON-RPC lines until we receive a response
     whose 'id' matches the one we sent.
 
+    `timeout` bounds the whole exchange (not each individual read), and the
+    amount of buffered data is capped at MAX_RESPONSE_BYTES.
+
     Any non-empty line that is not valid JSON will cause the handshake to fail
     (the exception will propagate to the caller).
     """
-    sock.settimeout(timeout)
-    file = sock.makefile("r", encoding="utf-8", newline="\n")
+    deadline = time.monotonic() + timeout
+    buf = b""
+    received = 0
 
-    for line in file:
-        line = line.strip()
-        if not line:
-            continue
-        # Do NOT catch JSONDecodeError here.
-        # If the line is not valid JSON, we want the handshake to fail.
+    while True:
+        while b"\n" in buf:
+            raw, buf = buf.split(b"\n", 1)
+            line = raw.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            # Do NOT catch JSONDecodeError here.
+            # If the line is not valid JSON, we want the handshake to fail.
+            data = json.loads(line)
+            if isinstance(data, dict) and data.get("id") == request_id:
+                return data
+
+        chunk = _recv_before(sock, 65536, deadline)
+        if not chunk:
+            break
+        received += len(chunk)
+        if received > MAX_RESPONSE_BYTES:
+            raise RuntimeError(
+                f"No JSON-RPC response with id={request_id} within "
+                f"{MAX_RESPONSE_BYTES} bytes from {host}:{port}"
+            )
+        buf += chunk
+
+    # Peer closed: a final line may lack its trailing newline.
+    line = buf.decode("utf-8", errors="replace").strip()
+    if line:
         data = json.loads(line)
         if isinstance(data, dict) and data.get("id") == request_id:
             return data
@@ -176,12 +218,14 @@ def _build_verack() -> bytes:
     return header + b""
 
 
-def _read_bitcoin_message(sock: socket.socket, timeout: float = 10.0) -> tuple[str, bytes]:
-    """Read a full Bitcoin P2P message (header + payload). Returns (command, payload)."""
-    sock.settimeout(timeout)
+def _read_bitcoin_message(sock: socket.socket, deadline: float) -> tuple[str, bytes]:
+    """Read a full Bitcoin P2P message (header + payload). Returns (command, payload).
+
+    `deadline` is an absolute time.monotonic() value bounding the whole read.
+    """
     header = b""
     while len(header) < 24:
-        chunk = sock.recv(24 - len(header))
+        chunk = _recv_before(sock, 24 - len(header), deadline)
         if not chunk:
             raise RuntimeError("connection closed reading header")
         header += chunk
@@ -190,10 +234,12 @@ def _read_bitcoin_message(sock: socket.socket, timeout: float = 10.0) -> tuple[s
     if magic != BITCOIN_MAGIC:
         raise RuntimeError(f"bad magic {magic.hex()}")
     command = command.rstrip(b"\x00").decode("ascii", errors="ignore")
+    if length > MAX_RESPONSE_BYTES:
+        raise RuntimeError(f"oversized '{command}' message ({length} bytes)")
 
     payload = b""
     while len(payload) < length:
-        chunk = sock.recv(length - len(payload))
+        chunk = _recv_before(sock, min(length - len(payload), 65536), deadline)
         if not chunk:
             raise RuntimeError("connection closed reading payload")
         payload += chunk
@@ -390,8 +436,7 @@ def run_electrum(task: Task) -> tuple[bool, str]:
         return False, f"Invalid port value: {port}"
 
     try:
-        with socket.create_connection((host, port), timeout=10) as sock:
-            sock.settimeout(10)
+        with socket.create_connection((host, port), timeout=SOCKET_TIMEOUT) as sock:
 
             if use_tls:
                 # Use TLS when explicitly requested
@@ -457,8 +502,7 @@ def run_stratum(task: Task) -> tuple[bool, str]:
         return False, f"Invalid port value: {port}"
 
     try:
-        with socket.create_connection((host, port), timeout=10) as sock:
-            sock.settimeout(10)
+        with socket.create_connection((host, port), timeout=SOCKET_TIMEOUT) as sock:
 
             # Stratum v1 mining.subscribe handshake
             request = {
@@ -503,8 +547,8 @@ def run_bitcoin(task: Task) -> tuple[bool, str]:
         return False, f"Invalid port value: {port}"
 
     try:
-        with socket.create_connection((host, port), timeout=10) as sock:
-            sock.settimeout(10)
+        with socket.create_connection((host, port), timeout=SOCKET_TIMEOUT) as sock:
+            deadline = time.monotonic() + HANDSHAKE_DEADLINE
 
             # Send our version message to initiate handshake
             version_msg = _build_version_message()
@@ -516,7 +560,7 @@ def run_bitcoin(task: Task) -> tuple[bool, str]:
             info = ""
             for _ in range(5):  # read a bounded number of messages
                 try:
-                    cmd, payload = _read_bitcoin_message(sock, timeout=8)
+                    cmd, payload = _read_bitcoin_message(sock, deadline)
                 except Exception:
                     if got_version:
                         break
@@ -550,7 +594,7 @@ def run_bitcoin(task: Task) -> tuple[bool, str]:
 
 def run_lightning(task: Task) -> tuple[bool, str]:
     """Connect to a Lightning node using pyln-proto (v26.04.1) high-level API."""
-    if lightning_connect is None or PrivateKey is None:
+    if LightningConnection is None or PrivateKey is None or PublicKey is None:
         return False, "pyln-proto is not installed (required for 'lightning' tasks)"
 
     host = task.params.get("host")
@@ -580,14 +624,22 @@ def run_lightning(task: Task) -> tuple[bool, str]:
         return False, "Invalid 'node_id' (must be hex-encoded 33-byte public key)"
 
     try:
-        # Use the high-level connect() helper from pyln-proto v26.04.1
+        # pyln-proto's high-level connect() opens its socket without any
+        # timeout, so a silent peer would block the handshake forever.
+        # Open the socket ourselves (with a timeout) and drive the Noise
+        # handshake through LightningConnection directly.
         local_privkey = PrivateKey(os.urandom(32))
-        lconn = lightning_connect(local_privkey, node_id_bytes, host, port)
+        remote_pubkey = PublicKey(node_id_bytes)
+        with socket.create_connection((host, port), timeout=SOCKET_TIMEOUT) as sock:
+            # Act two is a single 50-byte recv(); the timeout bounds it.
+            sock.settimeout(SOCKET_TIMEOUT)
+            lconn = LightningConnection(sock, remote_pubkey, local_privkey, is_initiator=True)
+            lconn.shake()
 
-        # Handshake succeeded
-        remote_id = lconn.remote_pubkey.serializeCompressed().hex()
-        short_id = _short_nodeid(remote_id)
-        return True, f"Connected to Lightning node {short_id}"
+            # Handshake succeeded
+            remote_id = lconn.remote_pubkey.serializeCompressed().hex()
+            short_id = _short_nodeid(remote_id)
+            return True, f"Connected to Lightning node {short_id}"
 
     except TimeoutError:
         return False, f"Connection to {host}:{port} timed out"
@@ -652,6 +704,7 @@ def run_subsonic(task: Task) -> tuple[bool, str]:
     url = f"{scheme}://{host}:{port}/rest/ping.view?{query}"
 
     try:
+        deadline = time.monotonic() + HANDSHAKE_DEADLINE
         if use_https:
             # Relaxed TLS verification (many self-hosted Subsonic servers use self-signed certs)
             context = ssl.create_default_context()
@@ -659,12 +712,26 @@ def run_subsonic(task: Task) -> tuple[bool, str]:
             context.verify_mode = ssl.CERT_NONE
             https_handler = urllib.request.HTTPSHandler(context=context)
             opener = urllib.request.build_opener(https_handler)
-            response = opener.open(url, timeout=10)
         else:
-            response = urllib.request.urlopen(url, timeout=10)
+            opener = urllib.request.build_opener()
+
+        # urllib's timeout applies per socket operation only, so a server
+        # trickling the body could stall us indefinitely. Read in chunks
+        # under an overall deadline and size cap.
+        with opener.open(url, timeout=SOCKET_TIMEOUT) as response:
+            body = b""
+            while True:
+                if time.monotonic() > deadline:
+                    raise TimeoutError("overall deadline exceeded")
+                chunk = response.read1(65536)
+                if not chunk:
+                    break
+                body += chunk
+                if len(body) > MAX_RESPONSE_BYTES:
+                    return False, f"Response from {scheme}://{host}:{port} is too large"
 
         # Subsonic returns HTTP 200 even for auth failures; status is in the XML body
-        data = response.read().decode("utf-8", errors="replace")
+        data = body.decode("utf-8", errors="replace")
         root = ET.fromstring(data)
         status = root.get("status")
         api_version = root.get("version", "?")
