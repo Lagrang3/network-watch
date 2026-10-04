@@ -818,6 +818,7 @@ def run_clnrest(task: Task) -> tuple[bool, str]:
             return False, f"Failed to parse JSON response: {e}"
     else:
         msg = error or output or f"curl exited with code {result.returncode}"
+        msg = msg.split("\n")[-1]
         return False, f"Failed to reach {url}: {msg}"
 
 
@@ -865,6 +866,7 @@ def run_lndrest(task: Task) -> tuple[bool, str]:
             return False, f"Failed to parse JSON response: {e}"
     else:
         msg = error or output or f"curl exited with code {result.returncode}"
+        msg = msg.split("\n")[-1]
         return False, f"Failed to reach {url}: {msg}"
 
 
