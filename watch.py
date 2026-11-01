@@ -311,7 +311,7 @@ def run_http_get(task: Task) -> tuple[bool, str]:
     if not url:
         return False, "Missing required parameter 'url'"
 
-    cmd = ["curl", "-sS", "-I", "--max-time", "10", url]
+    cmd = ["curl", "-sS", "-I", "-L", "--max-time", "10", url]
 
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
@@ -326,15 +326,20 @@ def run_http_get(task: Task) -> tuple[bool, str]:
     error = (result.stderr or "").strip()
 
     if result.returncode == 0:
+        status_line = ""
         for line in output.splitlines():
             line = line.strip()
             if line.startswith("HTTP/"):
-                # Status line looks like "HTTP/1.1 200 OK" or "HTTP/2 200"
-                parts = line.split()
-                status_code = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
-                if 200 <= status_code < 300:
-                    return True, line
-                return False, line
+                # With -L, output can contain a whole redirect chain; the
+                # last status line is the final response.
+                status_line = line
+        if status_line:
+            # Status line looks like "HTTP/1.1 200 OK" or "HTTP/2 200"
+            parts = status_line.split()
+            status_code = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+            if 200 <= status_code < 300:
+                return True, status_line
+            return False, status_line
         return False, "No HTTP response received"
     else:
         msg = error or output or f"curl exited with code {result.returncode}"
