@@ -329,12 +329,13 @@ def run_http_get(task: Task) -> tuple[bool, str]:
         for line in output.splitlines():
             line = line.strip()
             if line.startswith("HTTP/"):
-                if line.endswith("200 OK"):
+                # Status line looks like "HTTP/1.1 200 OK" or "HTTP/2 200"
+                parts = line.split()
+                status_code = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+                if 200 <= status_code < 300:
                     return True, line
-                else:
-                    return False, line
-                return True, line
-        return True, "HTTP response received successfully"
+                return False, line
+        return False, "No HTTP response received"
     else:
         msg = error or output or f"curl exited with code {result.returncode}"
         return False, f"Failed to reach {url}: {msg}"
