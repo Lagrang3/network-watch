@@ -337,7 +337,10 @@ def run_http_get(task: Task) -> tuple[bool, str]:
             # Status line looks like "HTTP/1.1 200 OK" or "HTTP/2 200"
             parts = status_line.split()
             status_code = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
-            if 200 <= status_code < 300:
+            # 2xx means the target responded OK; 401 means the server is
+            # reachable but answered with an auth challenge, which is not a
+            # failure of the probe itself.
+            if 200 <= status_code < 300 or status_code == 401:
                 return True, status_line
             return False, status_line
         return False, "No HTTP response received"
