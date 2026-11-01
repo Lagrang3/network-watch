@@ -311,7 +311,7 @@ def run_http_get(task: Task) -> tuple[bool, str]:
     if not url:
         return False, "Missing required parameter 'url'"
 
-    cmd = ["curl", "-sS", "-I", "-L", "--max-time", "10", url]
+    cmd = ["curl", "-sS", "-i", "-L", "--max-time", "10", url]
 
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
