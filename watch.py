@@ -329,6 +329,10 @@ def run_http_get(task: Task) -> tuple[bool, str]:
         for line in output.splitlines():
             line = line.strip()
             if line.startswith("HTTP/"):
+                if line.endswith("200 OK"):
+                    return True, line
+                else:
+                    return False, line
                 return True, line
         return True, "HTTP response received successfully"
     else:
