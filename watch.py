@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import base64
 import concurrent.futures
 import hashlib
 import json
@@ -605,6 +606,138 @@ def run_bitcoin(task: Task) -> tuple[bool, str]:
         return False, f"Bitcoin handshake failed: {e}"
 
 
+def run_bitcoin_rpc(task: Task) -> tuple[bool, str]:
+    """Query a Bitcoin Core node over its JSON-RPC interface (basic auth)."""
+    rpcurl = task.params.get("rpcurl")
+    rpcuser = task.params.get("rpcuser")
+    rpcpassword = task.params.get("rpcpassword")
+
+    if not rpcurl:
+        return False, "Missing required parameter 'rpcurl'"
+    if rpcuser is None or rpcuser == "":
+        return False, "Missing required parameter 'rpcuser'"
+    if rpcpassword is None or rpcpassword == "":
+        return False, "Missing required parameter 'rpcpassword'"
+
+    # Allow both "http://host:port" and bare "host:port" forms.
+    if "://" not in str(rpcurl):
+        rpcurl = f"http://{rpcurl}"
+
+    try:
+        parsed = urllib.parse.urlsplit(str(rpcurl))
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return False, f"Invalid 'rpcurl' value: {rpcurl} (expected http://host:port)"
+
+        # Keep credentials (if embedded in rpcurl) out of status/error messages.
+        netloc = parsed.hostname
+        if parsed.port is not None:
+            netloc = f"{netloc}:{parsed.port}"
+    except ValueError as e:
+        return False, f"Invalid 'rpcurl' value: {e}"
+
+    display_url = urllib.parse.urlunsplit(
+        (parsed.scheme, netloc, parsed.path or "/", parsed.query, parsed.fragment)
+    )
+
+    # Bitcoin Core expects a single JSON-RPC object at the configured endpoint.
+    request_body = json.dumps(
+        {
+            "jsonrpc": "1.0",
+            "id": "network-watch",
+            "method": "getblockchaininfo",
+            "params": [],
+        }
+    ).encode("utf-8")
+    credentials = base64.b64encode(
+        f"{rpcuser}:{rpcpassword}".encode("utf-8")
+    ).decode("ascii")
+    request = urllib.request.Request(
+        display_url,
+        data=request_body,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Basic {credentials}",
+        },
+    )
+
+    try:
+        deadline = time.monotonic() + HANDSHAKE_DEADLINE
+        with urllib.request.urlopen(request, timeout=SOCKET_TIMEOUT) as response:
+            body = b""
+            while True:
+                if time.monotonic() > deadline:
+                    raise TimeoutError("overall deadline exceeded")
+                chunk = response.read1(65536)
+                if not chunk:
+                    break
+                body += chunk
+                if len(body) > MAX_RESPONSE_BYTES:
+                    return False, f"Response from {display_url} is too large"
+
+        data = json.loads(body.decode("utf-8", errors="replace"))
+        error = data.get("error") if isinstance(data, dict) else None
+        if error is not None:
+            if isinstance(error, dict):
+                return False, (
+                    f"Bitcoin RPC error {error.get('code', '?')}: "
+                    f"{error.get('message', 'unknown error')}"
+                )
+            return False, f"Bitcoin RPC error: {error}"
+
+        result = data.get("result") if isinstance(data, dict) else None
+        if not isinstance(result, dict):
+            return False, f"Unexpected response from Bitcoin RPC at {display_url}"
+
+        chain = result.get("chain", "?")
+        blocks = result.get("blocks", "?")
+        headers = result.get("headers")
+        progress = result.get("verificationprogress")
+        detail = f"Bitcoin RPC at {display_url} responded: chain={chain}, blocks={blocks}"
+        if headers is not None and headers != blocks:
+            detail += f", headers={headers}"
+        if isinstance(progress, (int, float)) and progress < 0.999:
+            detail += f", sync={progress * 100:.1f}%"
+        return True, detail
+
+    except urllib.error.HTTPError as e:
+        # Bitcoin Core returns 401 for bad credentials and 500 for RPC errors
+        # (with a JSON body describing the error).
+        try:
+            raw = e.read(MAX_RESPONSE_BYTES + 1)
+            data = json.loads(raw.decode("utf-8", errors="replace"))
+        except Exception:
+            data = None
+
+        if e.code in (401, 403):
+            return False, (
+                f"Bitcoin RPC authentication failed at {display_url} "
+                f"(HTTP {e.code}, check rpcuser/rpcpassword)"
+            )
+        if isinstance(data, dict) and data.get("error"):
+            error = data["error"]
+            if isinstance(error, dict):
+                return False, (
+                    f"Bitcoin RPC error {error.get('code', '?')}: "
+                    f"{error.get('message', 'unknown error')}"
+                )
+            return False, f"Bitcoin RPC error: {error}"
+        return False, f"HTTP {e.code} error from Bitcoin RPC at {display_url}: {e.reason}"
+    except urllib.error.URLError as e:
+        reason = str(e.reason) if e.reason else str(e)
+        if "timed out" in reason.lower():
+            return False, f"Connection to {display_url} timed out"
+        if "connection refused" in reason.lower():
+            return False, f"Connection refused to {display_url}"
+        return False, f"Connection error to {display_url}: {reason}"
+    except TimeoutError:
+        return False, f"Connection to {display_url} timed out"
+    except json.JSONDecodeError:
+        return False, f"Invalid JSON response received from Bitcoin RPC at {display_url}"
+    except Exception as e:
+        return False, f"Bitcoin RPC request failed: {e}"
+
+
 def run_lightning(task: Task) -> tuple[bool, str]:
     """Connect to a Lightning node using pyln-proto (v26.04.1) high-level API."""
     if LightningConnection is None or PrivateKey is None or PublicKey is None:
@@ -891,6 +1024,7 @@ TASK_RUNNERS: dict[str, Callable[[Task], tuple[bool, str]]] = {
     "electrum": run_electrum,
     "stratum": run_stratum,
     "bitcoin": run_bitcoin,
+    "bitcoin-rpc": run_bitcoin_rpc,
     "lightning": run_lightning,
     "subsonic": run_subsonic,
     "cln-rest": run_clnrest,

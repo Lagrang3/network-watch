@@ -24,6 +24,7 @@ It reads a YAML file defining tasks, executes them in the correct order (respect
 | `electrum`    | Connects to an Electrum server (TLS optional)    | `host`, `port`                    |
 | `stratum`     | Performs Stratum (Bitcoin mining) handshake      | `host`, `port`                    |
 | `bitcoin`     | Performs Bitcoin P2P version handshake           | `host` (port optional, default 8333) |
+| `bitcoin-rpc` | Queries a Bitcoin Core node over JSON-RPC        | `rpcurl`, `rpcuser`, `rpcpassword` |
 | `lightning`   | Connects to a Lightning node and reports node ID | `host`, `port`, `node_id`         |
 | `subsonic`    | Tries a handshake (ping) with a Subsonic media server | `host`, `port`, `user`, `password` |
 | `cln-rest`    | Tries to fetch 'getinfo' from a CLN REST API     | `url`, `rune` |
@@ -135,6 +136,23 @@ ssh-keyscan -p 2222 -t ed25519 -H 192.168.1.50
 - Common ports: 8333 (mainnet).
 - Connection refused, timeout, or failure to receive a valid 'version' response are treated as failures.
 - Useful for checking full node / peer reachability (different from Electrum/Stratum which are higher level).
+
+### bitcoin-rpc
+
+**Description:** Connects to a Bitcoin Core node's JSON-RPC interface and queries `getblockchaininfo`, verifying both network reachability and authentication.
+
+**Parameters:**
+- `rpcurl` (required): RPC endpoint, e.g. `http://192.168.1.10:8332` (the bare `host:port` form is also accepted)
+- `rpcuser` (required): RPC username (corresponds to `rpcuser` in `bitcoin.conf`)
+- `rpcpassword` (required): RPC password (corresponds to `rpcpassword` in `bitcoin.conf`)
+
+**Notes:**
+- Authentication is HTTP Basic auth, sent in the `Authorization` header (credentials are never placed in the URL or on a command line).
+- Calls `getblockchaininfo`; a JSON-RPC `error` object is treated as a failure (e.g. node still loading the block index).
+- HTTP 401/403 is reported as an authentication failure, making it easy to spot wrong `rpcuser`/`rpcpassword`.
+- On success, the detail includes the chain, block height, and (when relevant) header height and sync progress.
+- Also works against HTTPS endpoints, including nodes behind a reverse proxy at a path such as `https://node.example.com/wallet/main`.
+- The node must have `server=1` enabled in `bitcoin.conf` and its RPC port reachable from the host running `network-watch`.
 
 ### lightning
 
@@ -260,6 +278,15 @@ tasks:
     depends_on:
       - lan-ping
     description: "Verify Bitcoin peer reachability via P2P handshake"
+
+  - name: bitcoin-node-rpc
+    type: bitcoin-rpc
+    rpcurl: http://192.168.1.20:8332
+    rpcuser: networkwatch
+    rpcpassword: secret
+    depends_on:
+      - lan-ping
+    description: "Verify Bitcoin Core RPC reachability + credentials"
 
   - name: lnd-node
     type: lightning
